@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SF Deploy</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header>
+      <h1>SF Deploy</h1>
+      <div class="dir-bar">
+        <input id="dir" type="text" spellcheck="false" placeholder="Path to your Salesforce project or a subfolder" />
+        <button id="load" type="button">Load</button>
+        <button id="up" type="button" title="Go to parent directory">Up</button>
+      </div>
+      <p id="root-info" class="hint">Double-click a folder in the tree to open it as the root.</p>
+    </header>
+
+    <main>
+      <section class="panel tree-panel">
+        <div class="panel-head">
+          <input id="filter" type="search" placeholder="Filter files…" spellcheck="false" />
+          <button id="expand-all" type="button">Expand</button>
+          <button id="collapse-all" type="button">Collapse</button>
+          <button id="clear-sel" type="button">Clear</button>
+        </div>
+        <div class="panel-subhead">
+          <label class="checkbox" for="git-only">
+            <input id="git-only" type="checkbox" disabled />
+            <span>Only files modified in Git</span>
+          </label>
+          <span id="git-note" class="git-note"></span>
+        </div>
+        <div id="tree" class="tree" aria-label="Project files"></div>
+        <div class="panel-foot">
+          <span id="sel-count">0 files selected</span>
+          <span id="tree-note" class="note"></span>
+        </div>
+      </section>
+
+      <section class="panel run-panel">
+        <div class="form">
+          <label for="org">Target org alias</label>
+          <input id="org" type="text" spellcheck="false" placeholder="MyOrg123" />
+
+          <label for="extra">Additional arguments</label>
+          <input id="extra" type="text" spellcheck="false" placeholder="-c -r -g" />
+
+          <label class="checkbox">
+            <input id="collapse-dirs" type="checkbox" />
+            <span>Collapse fully-selected folders into one <code>--source-dir</code></span>
+          </label>
+        </div>
+
+        <div class="command-preview">
+          <div class="label">Command</div>
+          <pre id="preview"></pre>
+          <p id="cmd-note" class="cmd-note"></p>
+        </div>
+
+        <div class="actions">
+          <button id="deploy" type="button" class="primary">Deploy</button>
+          <button id="cancel" type="button" disabled>Cancel</button>
+          <span id="status" class="status"></span>
+        </div>
+
+        <div class="output-wrap">
+          <div class="label">Output</div>
+          <pre id="output" class="output"></pre>
+        </div>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
