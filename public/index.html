@@ -32,6 +32,17 @@
           </label>
           <span id="git-note" class="git-note"></span>
         </div>
+        <div class="panel-subhead">
+          <div class="group">
+            <label class="checkbox" for="recent-on">
+              <input id="recent-on" type="checkbox" />
+              <span>Highlight files changed in last</span>
+            </label>
+            <input id="recent-mins" class="mins" type="number" min="1" max="43200" step="1" value="10" aria-label="Highlight window in minutes" />
+            <span class="unit">min</span>
+          </div>
+          <span id="recent-note" class="git-note"></span>
+        </div>
         <div id="tree" class="tree" aria-label="Project files"></div>
         <div class="panel-foot">
           <span id="sel-count">0 files selected</span>

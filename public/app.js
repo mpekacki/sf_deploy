@@ -10,6 +10,9 @@ const el = {
   filter: $('filter'),
   gitOnly: $('git-only'),
   gitNote: $('git-note'),
+  recentOn: $('recent-on'),
+  recentMins: $('recent-mins'),
+  recentNote: $('recent-note'),
   expandAll: $('expand-all'),
   collapseAll: $('collapse-all'),
   clearSel: $('clear-sel'),
@@ -40,6 +43,8 @@ const state = {
   dirBoxes: new Map(),
   /** file path -> checkbox element */
   fileBoxes: new Map(),
+  /** path -> row element, for every row currently in the DOM */
+  rows: new Map(),
   totalFiles: 0,
   /** active lower-cased filter query, '' when unfiltered */
   filter: '',
@@ -51,6 +56,20 @@ const state = {
   gitReason: '',
   /** paths (relative to root) reported modified by git */
   modified: new Set(),
+  /** highlight files whose mtime is inside the window */
+  recentOn: false,
+  recentMinutes: 10,
+  /** path -> mtime (ms, server clock) for everything the last scan returned */
+  recent: new Map(),
+  /** of those, the ones still inside the window right now */
+  recentFiles: new Set(),
+  /** dirs with a recent file somewhere underneath */
+  recentDirs: new Set(),
+  /** server clock minus browser clock, so mtimes compare against local time */
+  clockSkew: 0,
+  /** false once the server tells us it cannot watch this root */
+  watching: false,
+  recentError: '',
   running: null,
 };
 
@@ -73,6 +92,8 @@ function saveSettings() {
     extra: el.extra.value,
     collapseDirs: el.collapseDirs.checked,
     gitOnly: el.gitOnly.checked,
+    recentOn: el.recentOn.checked,
+    recentMinutes: state.recentMinutes,
   };
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
@@ -175,6 +196,7 @@ function shouldExpand(depth) {
 function renderTree() {
   state.dirBoxes.clear();
   state.fileBoxes.clear();
+  state.rows.clear();
   rendered = 0;
   overflowed = false;
   matches = filtering() ? computeMatches() : null;
@@ -219,6 +241,11 @@ function buildItem(node, depth) {
 
   row.append(caret, box, name);
   li.appendChild(row);
+
+  // Rows appear as folders are expanded, so highlight on the way in as well as
+  // on refresh.
+  state.rows.set(node.path, row);
+  applyRecentClass(node.path, row);
 
   if (node.type === 'dir') {
     state.dirBoxes.set(node.path, box);
@@ -362,6 +389,235 @@ function updateGitUi() {
   el.gitNote.textContent = `${inTree} changed`;
 }
 
+function sameSet(a, b) {
+  if (a.size !== b.size) return false;
+  for (const value of a) if (!b.has(value)) return false;
+  return true;
+}
+
+/**
+ * Re-read git after something changed on disk. A file that has only just become
+ * modified is not in the set the tree was filtered against, so with "modified
+ * only" on it has no row at all — the tree has to be rebuilt, not just repainted.
+ */
+async function refreshGit() {
+  const before = state.modified;
+  await loadGitStatus();
+  if (!state.gitOnly || sameSet(before, state.modified)) return;
+
+  const scroll = el.tree.scrollTop;
+  renderTree();
+  el.tree.scrollTop = scroll;
+}
+
+let gitRefreshTimer = null;
+
+/** Longer than the highlight debounce: this one spawns a git process. */
+const GIT_REFRESH_DEBOUNCE_MS = 600;
+
+function scheduleGitRefresh() {
+  if (!state.gitOnly || !state.gitAvailable) return;
+  clearTimeout(gitRefreshTimer);
+  gitRefreshTimer = setTimeout(refreshGit, GIT_REFRESH_DEBOUNCE_MS);
+}
+
+// ------------------------------------------------------------- recent changes
+
+/** How often the window is re-evaluated, so files age out without an edit. */
+const RECENT_TICK_MS = 10000;
+/** A save can fire several watch events; wait for the burst to settle. */
+const RECENT_RELOAD_DEBOUNCE_MS = 400;
+const MAX_RECENT_MINUTES = 43200;
+
+/** Browser "now", nudged onto the server's clock — mtimes come from the server. */
+function serverNow() {
+  return Date.now() + state.clockSkew;
+}
+
+function describeAge(mtime) {
+  const mins = Math.max(0, Math.round((serverNow() - mtime) / 60000));
+  if (mins < 1) return 'Changed less than a minute ago';
+  if (mins < 60) return `Changed ${mins} minute${mins === 1 ? '' : 's'} ago`;
+  return `Changed ${Math.floor(mins / 60)}h ${mins % 60}m ago`;
+}
+
+function applyRecentClass(path, row) {
+  const node = state.nodes.get(path);
+  if (!node) return;
+
+  if (node.type === 'file') {
+    const hit = state.recentFiles.has(path);
+    row.classList.toggle('recent', hit);
+    if (hit) row.title = describeAge(state.recent.get(path));
+    else row.removeAttribute('title');
+  } else {
+    row.classList.toggle('recent-within', state.recentDirs.has(path));
+  }
+}
+
+/**
+ * Re-derive which of the scanned files are still inside the window and repaint.
+ * Cheap enough to run on a timer: it touches only the rows that exist in the DOM.
+ */
+function refreshRecentHighlights() {
+  const files = new Set();
+  const dirs = new Set();
+
+  if (state.recentOn) {
+    const cutoff = serverNow() - state.recentMinutes * 60000;
+    for (const [p, mtime] of state.recent) {
+      if (mtime < cutoff) continue;
+      files.add(p);
+      const parts = p.split('/');
+      for (let i = parts.length - 1; i > 0; i--) dirs.add(parts.slice(0, i).join('/'));
+    }
+  }
+
+  state.recentFiles = files;
+  state.recentDirs = dirs;
+  for (const [p, row] of state.rows) applyRecentClass(p, row);
+  updateRecentNote();
+}
+
+function updateRecentNote() {
+  if (!state.recentOn) {
+    el.recentNote.textContent = '';
+    return;
+  }
+  if (state.recentError) {
+    el.recentNote.textContent = state.recentError;
+    return;
+  }
+
+  // A file can be recent without being in the tree: created since the last
+  // Load, or sitting in a skipped folder.
+  let inTree = 0;
+  let missing = 0;
+  for (const p of state.recentFiles) {
+    const node = state.nodes.get(p);
+    if (node && node.type === 'file') inTree++;
+    else missing++;
+  }
+
+  let note = `${inTree} recent`;
+  if (missing) note += ` · ${missing} new — press Load`;
+  if (!state.watching) note += ' · polling';
+  el.recentNote.textContent = note;
+}
+
+let recentSeq = 0;
+
+async function loadRecent() {
+  if (!state.recentOn || !state.root) {
+    state.recent = new Map();
+    refreshRecentHighlights();
+    return;
+  }
+
+  const seq = ++recentSeq;
+  const root = state.root;
+  try {
+    const data = await api(
+      `/api/recent?dir=${encodeURIComponent(root)}&minutes=${state.recentMinutes}`
+    );
+    if (seq !== recentSeq || state.root !== root) return; // superseded
+    state.recent = new Map(Object.entries(data.files || {}));
+    state.clockSkew = data.now - Date.now();
+    state.recentError = '';
+  } catch (err) {
+    if (seq !== recentSeq) return;
+    state.recent = new Map();
+    state.recentError = err.message;
+  }
+  refreshRecentHighlights();
+}
+
+let recentReloadTimer = null;
+
+function scheduleRecentReload() {
+  clearTimeout(recentReloadTimer);
+  recentReloadTimer = setTimeout(loadRecent, RECENT_RELOAD_DEBOUNCE_MS);
+}
+
+/**
+ * Fold a watcher delta into the scan we already have. Cheaper than rescanning,
+ * and anything the watcher reports is by definition just-changed.
+ */
+function applyRecentDelta(changed, removed) {
+  for (const [p, mtime] of Object.entries(changed || {})) state.recent.set(p, mtime);
+  for (const p of removed || []) state.recent.delete(p);
+  refreshRecentHighlights();
+}
+
+/**
+ * The server watches the browsed root and streams what changed under it, so
+ * both tree options follow edits on disk without reloading the app: highlights
+ * repaint, and the git filter re-reads so a newly modified file gets a row.
+ * Where recursive watching is unavailable the periodic tick polls instead.
+ */
+let watchSource = null;
+
+function watchWanted() {
+  return (state.recentOn || state.gitOnly) && !!state.root;
+}
+
+function stopWatching() {
+  if (watchSource) {
+    watchSource.close();
+    watchSource = null;
+  }
+  clearTimeout(recentReloadTimer);
+  clearTimeout(gitRefreshTimer);
+  state.watching = false;
+}
+
+function startWatching() {
+  stopWatching();
+  if (!watchWanted()) return;
+
+  watchSource = new EventSource(`/api/watch?dir=${encodeURIComponent(state.root)}`);
+  watchSource.onmessage = (event) => {
+    const data = JSON.parse(event.data);
+    if (data.t === 'change') {
+      applyRecentDelta(data.changed, data.removed);
+      scheduleGitRefresh();
+    } else if (data.t === 'rescan') {
+      scheduleRecentReload(); // too big to itemise
+      scheduleGitRefresh();
+    } else {
+      state.watching = data.t === 'ready';
+      updateRecentNote();
+    }
+  };
+  // EventSource reconnects on its own; until it does, the tick keeps us honest.
+  watchSource.onerror = () => {
+    state.watching = false;
+    updateRecentNote();
+  };
+}
+
+setInterval(() => {
+  if (state.recentOn) refreshRecentHighlights(); // age files out of the window
+  if (state.watching) return;
+  // No watcher on this platform — poll, but only for what is switched on.
+  if (state.recentOn) loadRecent();
+  if (state.gitOnly) refreshGit();
+}, RECENT_TICK_MS);
+
+let minutesTimer = null;
+
+function scheduleMinutesChange() {
+  clearTimeout(minutesTimer);
+  minutesTimer = setTimeout(() => {
+    const value = Math.round(Number(el.recentMins.value));
+    if (!Number.isFinite(value) || value < 1) return; // mid-edit; wait for a usable number
+    state.recentMinutes = Math.min(value, MAX_RECENT_MINUTES);
+    if (state.recentMinutes !== value) el.recentMins.value = state.recentMinutes;
+    saveSettings();
+    loadRecent();
+  }, 300);
+}
+
 // ------------------------------------------------------------------- command
 
 /**
@@ -472,6 +728,7 @@ async function loadTree() {
     state.rootPrefix = data.rootPrefix || '';
     state.children = data.children;
     state.nodes = new Map();
+    state.recent = new Map(); // belongs to the previous root
     state.selected.clear();
     state.totalFiles = indexTree(state.children, state.nodes).length;
     state.filter = el.filter.value.trim().toLowerCase();
@@ -485,6 +742,10 @@ async function loadTree() {
     if (seq !== loadSeq) return;
     renderTree();
     saveSettings();
+
+    // Highlights are cosmetic, so they trail the tree rather than delaying it.
+    startWatching();
+    loadRecent();
 
     el.rootInfo.textContent = '';
     if (data.projectRoot) {
@@ -804,11 +1065,21 @@ el.up.addEventListener('click', () => {
 el.filter.addEventListener('input', scheduleFilter);
 el.gitOnly.addEventListener('change', async () => {
   state.gitOnly = el.gitOnly.checked;
-  // Re-read git each time it is switched on, so edits since load are picked up.
+  // Re-read git on the way in, so the first render is against a current set;
+  // the watcher keeps it current from there.
   if (state.gitOnly) await loadGitStatus();
   renderTree();
+  startWatching();
   saveSettings();
 });
+el.recentOn.addEventListener('change', () => {
+  state.recentOn = el.recentOn.checked;
+  saveSettings();
+  startWatching();
+  loadRecent();
+});
+el.recentMins.addEventListener('input', scheduleMinutesChange);
+
 el.expandAll.addEventListener('click', () => setExpandMode('all'));
 el.collapseAll.addEventListener('click', () => setExpandMode('none'));
 el.clearSel.addEventListener('click', () => {
@@ -837,6 +1108,10 @@ el.cancel.addEventListener('click', cancel);
   el.collapseDirs.checked = !!settings.collapseDirs;
   el.gitOnly.checked = !!settings.gitOnly;
   state.gitOnly = !!settings.gitOnly;
+  el.recentOn.checked = !!settings.recentOn;
+  state.recentOn = !!settings.recentOn;
+  state.recentMinutes = Math.min(Math.max(Number(settings.recentMinutes) || 10, 1), MAX_RECENT_MINUTES);
+  el.recentMins.value = state.recentMinutes;
 
   let start = settings.dir;
   if (!start) {

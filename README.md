@@ -24,7 +24,8 @@ to use another port, or `NO_OPEN=1` to skip launching the browser.
 2. **Select files** — tick the files to deploy. Ticking a folder ticks
    everything under it; partially selected folders show a dash.
    The filter box narrows the tree, and *Clear* drops the whole selection.
-   **Only files modified in Git** narrows it to uncommitted changes — see below.
+   **Only files modified in Git** narrows it to uncommitted changes, and
+   **Highlight files changed in last N min** tints what you just edited — see below.
 3. **Target org alias** — free text, passed straight to `--target-org`. It is
    not validated up front; if the alias is wrong, `sf` says so in the output.
 4. **Additional arguments** — anything else you want on the command line, e.g.
@@ -73,10 +74,57 @@ Two things worth knowing:
   can see would silently deploy the files you filtered out.
 
 The count next to the checkbox reflects changed files present in the tree, so it
-ignores anything in a skipped folder. Git is re-read each time you switch the
-option on, and whenever you load a directory — so after editing files, toggle it
-off and on to refresh. If the directory is not in a git repository, or `git` is
-not on `PATH`, the checkbox is disabled and says why.
+ignores anything in a skipped folder. If the directory is not in a git
+repository, or `git` is not on `PATH`, the checkbox is disabled and says why.
+
+**The list keeps itself current.** While the option is on, the server watches
+the directory and git is re-read whenever something changes on disk, so a file
+you have just edited gets a row within about a second — no reload, and no
+toggling off and on. Reverting a file drops its row again. Your selection is
+kept across the rebuild, so ticking files while you work is safe. (A file
+*created* since you loaded the directory is not in the tree at all, so it still
+needs a *Load* — see below.)
+
+## Highlight files changed in the last N minutes
+
+Ticking this tints every file whose modification time falls inside the window,
+with a bar down the left edge, so the handful you were just working on stand out
+in a tree of thousands. Folders holding one get a small dot — including
+collapsed ones, so you can still tell where the changes are without expanding.
+Hovering a highlighted file says how long ago it changed, and the count sits at
+the right of the row.
+
+It is a highlight, not a filter: the tree still shows everything, and nothing
+about the selection or the command changes. Use it alongside *Only files
+modified in Git* — that one narrows the tree, this one colours what is left.
+
+**Highlights follow the disk on their own.** The server watches the browsed
+directory and pushes through what changed, so saving a file in your editor
+lights it up a moment later with no reload. Files also drop out of the window as
+they age past N minutes, checked every 10 seconds. The same watcher keeps the
+Git list current, so the two options stay in step when both are on.
+
+Worth knowing:
+
+- **Modification time is not the same as "changed".** Anything that rewrites a
+  file bumps it — a `git checkout`, a formatter, a `sf project retrieve`. If
+  what you want is "what have I actually edited", that is the Git checkbox.
+- **New files need a *Load*.** A file created since you loaded the directory is
+  not in the tree yet, so there is no row to highlight. The count says so
+  (`3 recent · 1 new — press Load`) rather than quietly ignoring it.
+- **Skipped folders stay skipped**, so `node_modules` churn never triggers
+  anything.
+- The window accepts 1 minute to 30 days, and is remembered along with the
+  checkbox.
+
+Recursive directory watching is native on Windows and macOS, and needs Node 20
+on Linux. Where it is unavailable the app falls back to re-checking every 10
+seconds and the count says `polling`; both options still work, they just lag a
+little. Re-scanning stats every file in the tree (~1.4s for 63,000 files), which
+is why the watcher reports the changed paths instead — a full scan happens only
+when you switch the option on, change the window, or load a directory.
+
+The watcher runs whenever either tree option is on, and stops when both are off.
 
 ## Collapse fully-selected folders
 
@@ -124,4 +172,5 @@ Big orgs are handled lazily rather than by truncating:
   hidden from the tree.
 - The server binds to `127.0.0.1` only. It runs `sf` on your machine as you,
   with the arguments you supply — don't expose it to a network.
-- Org alias, extra arguments and the collapse toggle persist in `localStorage`.
+- Org alias, extra arguments, the collapse toggle and both tree filters persist
+  in `localStorage`.

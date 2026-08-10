@@ -15,6 +15,8 @@ const SKIP_DIRS = new Set(['node_modules', '.git', '.sfdx', '.sf', '.localdevser
 // Scanning is cheap (~60ms for 40k entries); this is a runaway guard, not a
 // performance limit. The browser renders the tree lazily, so it can cope.
 const MAX_NODES = Number(process.env.MAX_NODES) || 200000;
+// Upper bound for the "changed in the last N minutes" window: 30 days.
+const MAX_RECENT_MINUTES = 60 * 24 * 30;
 
 /** In-flight and finished deployments, keyed by id. */
 const deployments = new Map();
@@ -63,6 +65,160 @@ function buildTree(root) {
 
   const children = walk(root, '');
   return { children, truncated };
+}
+
+/**
+ * Modification times of every file under `root` touched at or after `cutoff`,
+ * keyed by the same relative paths buildTree produces.
+ *
+ * Unlike buildTree this has to stat each file, so it is kept separate — the
+ * tree scan stays cheap for everyone who never turns highlighting on.
+ */
+function scanRecent(root, cutoff) {
+  const files = {};
+  let count = 0;
+
+  function walk(abs, rel) {
+    let entries;
+    try {
+      entries = fs.readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || SKIP_DIRS.has(entry.name)) continue;
+      if (count >= MAX_NODES) return;
+      count++;
+      const childAbs = path.join(abs, entry.name);
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(childAbs, childRel);
+      } else if (entry.isFile()) {
+        let stat;
+        try {
+          stat = fs.statSync(childAbs, { throwIfNoEntry: false });
+        } catch {
+          continue; // unreadable; nothing to highlight
+        }
+        if (stat && stat.mtimeMs >= cutoff) files[childRel] = Math.round(stat.mtimeMs);
+      }
+    }
+  }
+
+  walk(root, '');
+  return files;
+}
+
+// ------------------------------------------------------------------- watching
+
+/**
+ * One recursive watcher per browsed root, shared by every connected client, so
+ * the UI follows edits on disk without reloading or polling.
+ *
+ * The watcher names the paths that changed, and only those get stat'd — a full
+ * scan costs ~1.4s on a 63,000-file tree, which is far too much to repeat on
+ * every save. So clients scan once and then live on these deltas.
+ *
+ * Recursive watching is native on Windows and macOS, and needs Node 20 on
+ * Linux. Where it is unavailable the client is told so and falls back to
+ * polling, so the feature degrades rather than breaking.
+ */
+const watchers = new Map();
+
+const WATCH_DEBOUNCE_MS = 300;
+// Past this many paths in one batch, a full rescan is the cheaper answer —
+// and keeps a `git checkout` from building an enormous event.
+const MAX_WATCH_BATCH = 5000;
+
+function sendEvent(res, event) {
+  res.write(`data: ${JSON.stringify(event)}\n\n`);
+}
+
+/** True for paths inside a folder the tree hides — editors churn these. */
+function inSkippedDir(filename) {
+  return filename.split('/').some((segment) => SKIP_DIRS.has(segment));
+}
+
+function flushWatch(root, entry) {
+  entry.timer = null;
+  const pending = entry.pending;
+  entry.pending = new Set();
+
+  if (pending.size > MAX_WATCH_BATCH) {
+    for (const client of entry.clients) sendEvent(client, { t: 'rescan' });
+    return;
+  }
+
+  const changed = {};
+  const removed = [];
+  for (const rel of pending) {
+    let stat;
+    try {
+      stat = fs.statSync(path.join(root, rel.split('/').join(path.sep)), { throwIfNoEntry: false });
+    } catch {
+      continue; // unreadable; leave whatever the client already has
+    }
+    if (!stat) removed.push(rel);
+    else if (stat.isFile()) changed[rel] = Math.round(stat.mtimeMs);
+  }
+
+  if (!removed.length && !Object.keys(changed).length) return;
+  for (const client of entry.clients) sendEvent(client, { t: 'change', changed, removed });
+}
+
+function acquireWatch(root, res) {
+  let entry = watchers.get(root);
+
+  if (!entry) {
+    entry = {
+      watcher: null,
+      clients: new Set(),
+      /** paths changed since the last flush, relative to root, posix-style */
+      pending: new Set(),
+      timer: null,
+      supported: true,
+      reason: '',
+    };
+    const fail = (err) => {
+      entry.supported = false;
+      entry.reason = err.message;
+      for (const client of entry.clients) sendEvent(client, { t: 'unsupported', reason: err.message });
+    };
+
+    try {
+      entry.watcher = fs.watch(root, { recursive: true, persistent: false }, (_type, filename) => {
+        // A null filename means the platform could not say what changed.
+        if (!filename) {
+          for (const client of entry.clients) sendEvent(client, { t: 'rescan' });
+          return;
+        }
+        const rel = String(filename).split(/[\\/]/).join('/');
+        if (inSkippedDir(rel)) return;
+
+        // One save fires several events; batch them into a single message.
+        entry.pending.add(rel);
+        if (!entry.timer) entry.timer = setTimeout(() => flushWatch(root, entry), WATCH_DEBOUNCE_MS);
+      });
+      entry.watcher.on('error', fail);
+    } catch (err) {
+      fail(err);
+    }
+    watchers.set(root, entry);
+  }
+
+  entry.clients.add(res);
+  return entry;
+}
+
+function releaseWatch(root, res) {
+  const entry = watchers.get(root);
+  if (!entry) return;
+  entry.clients.delete(res);
+  if (entry.clients.size) return;
+
+  if (entry.timer) clearTimeout(entry.timer);
+  if (entry.watcher) entry.watcher.close();
+  watchers.delete(root);
 }
 
 /**
@@ -388,6 +544,39 @@ const server = http.createServer(async (req, res) => {
       const root = path.resolve(url.searchParams.get('dir') || '');
       if (!fs.existsSync(root)) return sendJson(res, 400, { error: `Directory not found: ${root}` });
       return sendJson(res, 200, await gitModified(root));
+    }
+
+    if (req.method === 'GET' && pathname === '/api/recent') {
+      const root = path.resolve(url.searchParams.get('dir') || '');
+      if (!fs.existsSync(root)) return sendJson(res, 400, { error: `Directory not found: ${root}` });
+
+      const asked = Number(url.searchParams.get('minutes'));
+      const minutes = Math.min(Math.max(Number.isFinite(asked) ? asked : 10, 1), MAX_RECENT_MINUTES);
+      // The client compares against its own clock, so hand it ours to correct by.
+      const now = Date.now();
+      return sendJson(res, 200, { now, minutes, files: scanRecent(root, now - minutes * 60000) });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/watch') {
+      const root = path.resolve(url.searchParams.get('dir') || '');
+      if (!fs.existsSync(root)) return sendJson(res, 400, { error: `Directory not found: ${root}` });
+
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+
+      const entry = acquireWatch(root, res);
+      sendEvent(res, entry.supported ? { t: 'ready' } : { t: 'unsupported', reason: entry.reason });
+
+      const ping = setInterval(() => res.write(': ping\n\n'), 30000);
+      req.on('close', () => {
+        clearInterval(ping);
+        releaseWatch(root, res);
+      });
+      return undefined;
     }
 
     if (req.method === 'POST' && pathname === '/api/deploy') {
